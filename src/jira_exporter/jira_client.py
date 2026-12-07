@@ -313,14 +313,16 @@ class JiraClient:
             raise
 
     def _paged_values(self, path: str, keys: tuple[str, ...],
-                      cancelled: Callable[[], bool] | None = None) -> list[dict]:
+                      cancelled: Callable[[], bool] | None = None,
+                      params: dict | None = None) -> list[dict]:
         """Collect every page of a startAt/maxResults list endpoint."""
         out, start = [], 0
         while True:
             if cancelled and cancelled():
                 return out
             try:
-                data = self._request("GET", path, params={"startAt": start, "maxResults": 50},
+                data = self._request("GET", path, params={**(params or {}), "startAt": start,
+                                                          "maxResults": 50},
                                      cancelled=cancelled)
             except Cancelled:
                 return out
@@ -332,6 +334,82 @@ class JiraClient:
                 return out
             if data.get("isLast") is None and total is None and len(items) < 50:
                 return out
+
+    # -------------------------------------------------- users, groups and roles ---
+    # Data Center identifies users by username ("name"), Cloud by "accountId".
+    USER_PAGE = 1000
+
+    def all_users(self, cancelled: Callable[[], bool] | None = None,
+                  progress: Callable[[int], None] | None = None) -> list[dict]:
+        """Every user, active and inactive. Data Center: /user/search with username "."
+        (which Jira matches against every user); Cloud: /users/search. Pages until Jira
+        sends an empty page or nothing new, since some versions cap a page below
+        USER_PAGE."""
+        if self.is_cloud:
+            path, params = f"{self.api}/users/search", {}
+        else:
+            path = f"{self.api}/user/search"
+            params = {"username": ".", "includeActive": "true", "includeInactive": "true"}
+        seen: dict[str, dict] = {}
+        start = 0
+        while not (cancelled and cancelled()):
+            page = self._request("GET", path, cancelled=cancelled,
+                                 params={**params, "startAt": start,
+                                         "maxResults": self.USER_PAGE})
+            if not isinstance(page, list):
+                page = page.get("values", []) if isinstance(page, dict) else []
+            new = [u for u in page if user_id(u) and user_id(u) not in seen]
+            for u in new:
+                seen[user_id(u)] = u
+            if progress:
+                progress(len(seen))
+            if not new:
+                break
+            start += len(page)
+        return list(seen.values())
+
+    def all_groups(self, cancelled: Callable[[], bool] | None = None) -> list[dict]:
+        """Every group ({"name", and on Cloud "groupId"}). Data Center has no paged
+        group list, so this asks the group picker for up to 10,000 at once."""
+        if self.is_cloud:
+            return self._paged_values(f"{self.api}/group/bulk", ("values",), cancelled)
+        data = self._request("GET", f"{self.api}/groups/picker", cancelled=cancelled,
+                             params={"query": "", "maxResults": 10000})
+        groups = list(data.get("groups") or [])
+        total = data.get("total")
+        if isinstance(total, int) and total > len(groups):
+            self._note(f"Jira listed only {len(groups)} of {total} groups; members of the "
+                       "others are missing from the Groups column.")
+        return groups
+
+    def group_members(self, group: dict,
+                      cancelled: Callable[[], bool] | None = None) -> list[dict]:
+        """Members of a group, inactive users included."""
+        params = {"includeInactiveUsers": "true"}
+        if self.is_cloud and group.get("groupId"):
+            params["groupId"] = group["groupId"]
+        else:
+            params["groupname"] = group["name"]
+        return self._paged_values(f"{self.api}/group/member", ("values",), cancelled, params)
+
+    def all_projects(self, cancelled: Callable[[], bool] | None = None) -> list[dict]:
+        if self.is_cloud:
+            return self._paged_values(f"{self.api}/project/search", ("values",), cancelled)
+        return self._request("GET", f"{self.api}/project", cancelled=cancelled)
+
+    def project_roles(self, project_key: str,
+                      cancelled: Callable[[], bool] | None = None) -> dict[str, str]:
+        """Role name -> role id for a project."""
+        data = self._request("GET", f"{self.api}/project/{quote(project_key, safe='')}/role",
+                             cancelled=cancelled)
+        return {name: str(url).rstrip("/").rsplit("/", 1)[-1] for name, url in data.items()}
+
+    def project_role(self, project_key: str, role_id: str,
+                     cancelled: Callable[[], bool] | None = None) -> dict:
+        """One role in a project, with its "actors" (users and groups)."""
+        return self._request(
+            "GET", f"{self.api}/project/{quote(project_key, safe='')}/role/"
+                   f"{quote(str(role_id), safe='')}", cancelled=cancelled)
 
     # Jira Software (agile) API: the same /rest/agile/1.0 paths on Cloud and Data Center.
     AGILE = "/rest/agile/1.0"
@@ -503,6 +581,11 @@ class JiraClient:
                 progress(start, total)
             if not issues or start >= total:
                 return
+
+
+def user_id(user: dict) -> str:
+    """A user's username on Data Center, or accountId on Cloud."""
+    return str(user.get("name") or user.get("accountId") or "")
 
 
 def _retry_after(resp: requests.Response, attempt: int, cap: float) -> float:

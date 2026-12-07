@@ -9,8 +9,9 @@ A desktop app (Windows and macOS) for Jira users with normal Jira access, on **J
   - **Cloud:** email and an [API token](https://id.atlassian.com/manage-profile/security/api-tokens). Cloud doesn't accept account passwords for API access.
   - The type is picked automatically when the URL ends in `.atlassian.net`, and you can change it for Cloud sites on a custom domain.
 - **Excel export:** enter any JQL query and the app fetches every matching issue page by page, writing them to `.xlsx` with a styled header, filters and real date cells.
+- **Export users:** every Jira user, active and inactive, with their groups and project roles. See [Exporting users](#exporting-users).
 - **Configurable fields:** `config/fields.json` sets which fields are exported and in what order.
-- **Menus:** **Jira** (Login, Logout, Exit), **Configuration** (Discover fields), **Extract** (JQL Extract), **Jira Actions** (Create Sprint) and **Reports** (Sprint Report, Velocity Chart, Burndown Chart). The app opens on a start screen. The login form appears only when you choose **Jira > Login**, and the export form only when you choose **Extract > JQL Extract**; after logging in or out you're back on the start screen. Items that need a Jira connection are greyed out until you log in, and Logout is greyed out while an export runs.
+- **Menus:** **Jira** (Login, Logout, Exit), **Configuration** (Discover fields), **Extract** (JQL Extract, Export Users), **Jira Actions** (Create Sprint) and **Reports** (Sprint Report, Velocity Chart, Burndown Chart). The app opens on a start screen. The login form appears only when you choose **Jira > Login**, and the export form only when you choose **Extract > JQL Extract**; after logging in or out you're back on the start screen. Items that need a Jira connection are greyed out until you log in, and Logout is greyed out while an export runs.
 - **Discover fields:** pick a project and the app lists the fields it uses, so you can tick the ones you want and save them as a `fields.json`.
 - **Create Sprint:** pick a team, project and sprint number, and the app creates the sprint on that team's Scrum board, using the settings in `config/sprints.xlsx`.
 - **Sprint Report:** a table of each team's recent closed sprints: committed, completed and spilled issues and story points, how many issues changed during the sprint, and the completion percentage. Export it to Excel.
@@ -178,6 +179,23 @@ QT_QPA_PLATFORM=offscreen pytest -q
 ```
 
 The tests run against a local fake Jira server, including a headless run of the real window: log in, export 250 issues across 3 pages, and check the Excel file. They also scan a project with **Discover fields**, save a `fields.json` from it and export with that file.
+
+## Exporting users
+
+**Extract > Export Users...** saves every Jira user to Excel, with two sheets:
+
+- **Users:** one row per user: Username, Full name, Email address, Status (Active or Inactive), Groups and Project roles. Groups and roles are comma-separated, for example `ABC: Developers, XYZ: Users (via group jira-devs)`.
+- **Project roles:** one row per user, project and role: Username, Full name, Project key, Project name, Role, and Via (`Direct`, or the group that gives the user the role). Use the filter to answer questions like "who are the Developers in ABC".
+
+How it reads Jira (log in as a Jira administrator to see everything):
+
+- **Users:** Data Center `GET /rest/api/2/user/search?username=.` with inactive users included; Cloud `GET /rest/api/3/users/search`. Cloud app and bot accounts are skipped. On Cloud the Username column holds the account ID, and Email is blank for people who hide it.
+- **Groups:** the group list (Data Center's group picker, up to 10,000 groups; Cloud's `/group/bulk`), then each group's members.
+- **Project roles:** every project's roles and their members. A group in a role is expanded to its members, with the group named in Via.
+
+This makes one request per group and per project role, so on a large Jira it can take a while; the same rate-limit pacing, retries and Cancel as the JQL export apply. If your account can't read the group list, Groups is left blank; projects whose roles you can't read are listed in a warning. Users found only through a group or role are included too. The step timing log is saved next to the file as `<name>-timing.log`.
+
+These calls have been tested against a simulated Jira, not a real one: if the user search returns nobody on your Jira version, the log says so.
 
 ## Export timing
 

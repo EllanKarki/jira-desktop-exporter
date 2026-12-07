@@ -42,6 +42,7 @@ from jira_exporter.timing import ExportTimer
 from jira_exporter.fields_dialog import FieldsDialog
 from jira_exporter.report_dialog import SprintReportDialog
 from jira_exporter.sprint_dialog import SprintDialog
+from jira_exporter.users_dialog import UsersDialog
 from jira_exporter.velocity_dialog import VelocityDialog
 from jira_exporter.jira_client import (
     CLOUD,
@@ -534,6 +535,7 @@ class MainWindow(QMainWindow):
         self.report_dialog: SprintReportDialog | None = None
         self.velocity_dialog: VelocityDialog | None = None
         self.burndown_dialog: BurndownDialog | None = None
+        self.users_dialog: UsersDialog | None = None
         self.stack = QStackedWidget()
         self.start = StartPage()
         self.login = LoginPage(settings)
@@ -573,6 +575,9 @@ class MainWindow(QMainWindow):
         self.jql_action = QAction("&JQL Extract", self)
         self.jql_action.triggered.connect(self._show_extract)
         extract.addAction(self.jql_action)
+        self.users_action = QAction("Export &Users...", self)
+        self.users_action.triggered.connect(self._export_users)
+        extract.addAction(self.users_action)
 
         actions = bar.addMenu("Jira &Actions")
         self.sprint_action = QAction("Create &Sprint...", self)
@@ -604,6 +609,7 @@ class MainWindow(QMainWindow):
         self.logout_action.setEnabled(logged_in and not exporting)
         self.discover_action.setEnabled(logged_in)
         self.jql_action.setEnabled(logged_in)
+        self.users_action.setEnabled(logged_in)
         self.sprint_action.setEnabled(logged_in)
         self.sprint_report_action.setEnabled(logged_in)
         self.velocity_action.setEnabled(logged_in)
@@ -625,6 +631,19 @@ class MainWindow(QMainWindow):
     def _discover_fields(self):
         if self._logged_in():
             self.export._discover_fields()
+
+    def _export_users(self):
+        if not self._logged_in():
+            return
+        if self.users_dialog is not None:
+            self.users_dialog.raise_()
+            self.users_dialog.activateWindow()
+            return
+        dialog = UsersDialog(self.export.client, self.settings, self)
+        dialog.setAttribute(Qt.WA_DeleteOnClose)
+        dialog.destroyed.connect(lambda *_: setattr(self, "users_dialog", None))
+        self.users_dialog = dialog
+        dialog.open()
 
     def _create_sprint(self):
         if not self._logged_in():
@@ -689,7 +708,8 @@ class MainWindow(QMainWindow):
     def _on_logout(self):
         if self.sprint_dialog is not None:
             self.sprint_dialog.reject()  # it holds the old session
-        for dialog in (self.report_dialog, self.velocity_dialog, self.burndown_dialog):
+        for dialog in (self.report_dialog, self.velocity_dialog, self.burndown_dialog,
+                       self.users_dialog):
             if dialog is not None:
                 dialog.reject()
         self.export.client = None

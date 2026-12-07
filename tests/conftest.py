@@ -143,6 +143,51 @@ ISSUES = [
 ]
 
 
+# Users, groups and project roles for "Export users". On Cloud, ids are accountIds.
+def _person(uid, name, email, active, cloud):
+    base = {"displayName": name, "emailAddress": email, "active": active}
+    return dict(base, accountId=uid, accountType="atlassian") if cloud else dict(base, name=uid)
+
+
+def directory(cloud):
+    ids = ({"alice": "acc-alice", "bob": "acc-bob", "carol": "acc-carol", "dave": "acc-dave"}
+           if cloud else {k: k for k in ("alice", "bob", "carol", "dave")})
+    people = {
+        "alice": _person(ids["alice"], "Alice A", "alice@example.com", True, cloud),
+        "bob": _person(ids["bob"], "Bob B", "bob@example.com", False, cloud),
+        "carol": _person(ids["carol"], "Carol C", "", True, cloud),
+        # dave is only found through a group, not the user search.
+        "dave": _person(ids["dave"], "Dave D", "dave@example.com", True, cloud),
+    }
+    search = [people["alice"], people["bob"], people["carol"]]
+    if cloud:
+        search.append({"accountId": "acc-bot", "accountType": "app", "displayName": "Bot",
+                       "active": True})
+    groups = {"jira-devs": [people["alice"], people["dave"]],
+              "jira-admins": [people["alice"]], "empty-group": []}
+
+    def user_actor(who):
+        if cloud:
+            return {"type": "atlassian-user-role-actor", "displayName": people[who]["displayName"],
+                    "actorUser": {"accountId": ids[who]}}
+        return {"type": "atlassian-user-role-actor", "name": who,
+                "displayName": people[who]["displayName"]}
+
+    def group_actor(name):
+        if cloud:
+            return {"type": "atlassian-group-role-actor", "displayName": name,
+                    "actorGroup": {"name": name, "displayName": name, "groupId": f"gid-{name}"}}
+        return {"type": "atlassian-group-role-actor", "name": name, "displayName": name}
+
+    projects = [{"key": "ABC", "name": "Alpha"}, {"key": "XYZ", "name": "Xray"}]
+    roles = {
+        "ABC": {"Developers": ("10001", [user_actor("bob"), group_actor("jira-devs")]),
+                "Users": ("10002", [user_actor("carol")])},
+        "XYZ": {"Developers": ("10001", [user_actor("alice")])},
+    }
+    return {"search": search, "groups": groups, "projects": projects, "roles": roles}
+
+
 class FakeJira(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -220,6 +265,9 @@ class FakeJira(BaseHTTPRequestHandler):
             return self._agile_get(url.path.split("/")[4:], parse_qs(url.query))
         parts = url.path.split("/")[4:]  # after /rest/api/<n>/
         if url.path.startswith("/rest/api/3/" if cloud else "/rest/api/2/"):
+            people = self._directory(parts, parse_qs(url.query), cloud)
+            if people is not None:
+                return people
             if parts[:1] == ["project"] and len(parts) == 2:
                 if parts[1] in (PROJECT["key"], PROJECT["id"]):
                     return self._send(200, PROJECT)
@@ -229,6 +277,58 @@ class FakeJira(BaseHTTPRequestHandler):
             if parts[:2] == ["issue", "createmeta"] and len(parts) in (4, 5):
                 return self._createmeta(parts, parse_qs(url.query), cloud)
         self._send(404, {"errorMessages": ["not found"]})
+
+    def _directory(self, parts, query, cloud):
+        """Users, groups, projects and roles; None when the path is something else."""
+        d = self.server.directory
+        q = {k: v[0] for k, v in query.items()}
+        start = int(q.get("startAt", 0))
+        what = "/".join(parts)
+        if what == ("users/search" if cloud else "user/search"):
+            self.server.requests.append((self.path, None))
+            if not cloud and (q.get("username") != "." or q.get("includeInactive") != "true"):
+                return self._send(400, {"errorMessages": ["username is required"]})
+            return self._send(200, d["search"][start:start + 2])  # pages of 2 at most
+        if what == ("group/bulk" if cloud else "groups/picker"):
+            if self.server.groups_status:
+                return self._send(self.server.groups_status, {"errorMessages": ["denied"]})
+            names = list(d["groups"])
+            if cloud:
+                vals = [{"name": n, "groupId": f"gid-{n}"} for n in names[start:start + 2]]
+                return self._send(200, {"values": vals, "isLast": start + 2 >= len(names)})
+            return self._send(200, {"header": f"Showing {len(names)} of {len(names)}",
+                                    "total": len(names), "groups": [{"name": n} for n in names]})
+        if what == "group/member":
+            self.server.requests.append((self.path, None))
+            name = q.get("groupname") or q.get("groupId", "").removeprefix("gid-")
+            if cloud and "groupname" in q:
+                return self._send(400, {"errorMessages": ["use groupId"]})
+            if q.get("includeInactiveUsers") != "true":
+                return self._send(400, {"errorMessages": ["expected includeInactiveUsers"]})
+            members = d["groups"].get(name)
+            if members is None:
+                return self._send(404, {"errorMessages": ["no such group"]})
+            page = members[start:start + 1]  # force paging
+            return self._send(200, {"values": page, "total": len(members),
+                                    "isLast": start + 1 >= len(members)})
+        if what == ("project/search" if cloud else "project"):
+            if cloud:
+                return self._send(200, {"values": d["projects"], "isLast": True,
+                                        "total": len(d["projects"])})
+            return self._send(200, d["projects"])
+        if parts[:1] == ["project"] and len(parts) in (3, 4) and parts[2] == "role":
+            key = parts[1]
+            if key in self.server.roles_denied:
+                return self._send(403, {"errorMessages": ["You cannot edit the configuration"]})
+            roles = d["roles"].get(key, {})
+            base = f"http://jira/rest/api/{3 if cloud else 2}/project/{key}/role/"
+            if len(parts) == 3:
+                return self._send(200, {n: base + rid for n, (rid, _) in roles.items()})
+            for n, (rid, actors) in roles.items():
+                if rid == parts[3]:
+                    return self._send(200, {"name": n, "id": int(rid), "actors": actors})
+            return self._send(404, {"errorMessages": ["no such role"]})
+        return None
 
     def _agile_get(self, parts, query):
         if parts[:1] == ["board"] and len(parts) in (2, 3) and parts[1].isdigit():
@@ -372,6 +472,9 @@ def _serve(cloud):
     srv.slow_delay = 1.0
     srv.slow_pages = []  # page sizes that were answered too late
     srv.limit_headers = {}  # extra headers on those, e.g. X-RateLimit-FillRate
+    srv.directory = directory(cloud)  # users, groups, projects and roles
+    srv.groups_status = None  # e.g. 403 to refuse the group list
+    srv.roles_denied = set()  # project keys whose roles answer 403
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv
 
