@@ -187,11 +187,13 @@ The tests run against a local fake Jira server, including a headless run of the 
 - **Users:** one row per user: Username, Full name, Email address, Status (Active or Inactive), Groups and Project roles. Groups and roles are comma-separated, for example `ABC: Developers, XYZ: Users (via group jira-devs)`.
 - **Project roles:** one row per user, project and role: Username, Full name, Project key, Project name, Role, and Via (`Direct`, or the group that gives the user the role). Use the filter to answer questions like "who are the Developers in ABC".
 
+**Projects** and **Project roles** are drop-down lists with a tick box per item, filled from Jira when the form opens. Leave both on **All** to export every user. Tick some projects, some roles, or both, to export only the users who hold one of the ticked roles in one of the ticked projects; the Project roles sheet then lists only those projects and roles, and only those are read from Jira, so the export is quicker. Groups still lists all of each user's groups. Your choice is remembered for next time.
+
 How it reads Jira (log in as a Jira administrator to see everything):
 
 - **Users:** Data Center `GET /rest/api/2/user/search?username=.` with inactive users included; Cloud `GET /rest/api/3/users/search`. Cloud app and bot accounts are skipped. On Cloud the Username column holds the account ID, and Email is blank for people who hide it.
 - **Groups:** the group list (Data Center's group picker, up to 10,000 groups; Cloud's `/group/bulk`), then each group's members.
-- **Project roles:** every project's roles and their members. A group in a role is expanded to its members, with the group named in Via.
+- **Project roles:** every project role (`/rest/api/{2|3}/role`, for the drop-down), then each selected project's roles and their members. A group in a role is expanded to its members, with the group named in Via.
 
 This makes one request per group and per project role, so on a large Jira it can take a while; the same rate-limit pacing, retries and Cancel as the JQL export apply. If your account can't read the group list, Groups is left blank; projects whose roles you can't read are listed in a warning. Users found only through a group or role are included too. The step timing log is saved next to the file as `<name>-timing.log`.
 

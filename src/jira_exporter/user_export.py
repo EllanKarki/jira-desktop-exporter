@@ -39,9 +39,14 @@ class UserReport:
 def collect(client: JiraClient, say: Callable[[str], None],
             progress: Callable[[str, int, int], None] | None = None,
             cancelled: Callable[[], bool] | None = None,
-            step: Callable[[str], None] | None = None) -> UserReport:
+            step: Callable[[str], None] | None = None,
+            projects_wanted: list[str] | None = None,
+            roles_wanted: list[str] | None = None) -> UserReport:
     """Read users, then group memberships, then every project's role members.
 
+    `projects_wanted` (project keys) and `roles_wanted` (role names) limit the roles
+    read to those; when either is given, only users holding one of those roles are
+    kept. None or empty means all.
     A permission error on groups or roles is a warning: that column is left blank.
     Raises Cancelled if `cancelled()` turns true."""
     progress = progress or (lambda *a: None)
@@ -114,7 +119,15 @@ def collect(client: JiraClient, say: Callable[[str], None],
         report.roles_ok = False
         warn(f"Could not read the project list, so Project roles is left blank: {exc}")
         return report
+    if projects_wanted:
+        wanted = set(projects_wanted)
+        missing = wanted - {p.get("key") for p in projects}
+        if missing:
+            warn("These projects were not found, or you can't see them: "
+                 + ", ".join(sorted(missing)))
+        projects = [p for p in projects if p.get("key") in wanted]
     step(f"Read {len(projects)} projects")
+    role_filter = {r.lower() for r in roles_wanted or []}
     denied = []
     seen = set()
     for i, p in enumerate(projects, 1):
@@ -124,6 +137,8 @@ def collect(client: JiraClient, say: Callable[[str], None],
         try:
             roles = client.project_roles(key, stop)
             for role_name, role_id in roles.items():
+                if role_filter and role_name.lower() not in role_filter:
+                    continue
                 check()
                 role = client.project_role(key, role_id, stop)
                 for actor in role.get("actors") or []:
@@ -145,6 +160,11 @@ def collect(client: JiraClient, say: Callable[[str], None],
         if len(denied) == len(projects):
             report.roles_ok = False
     step(f"Read the roles of {len(projects)} projects")
+    if projects_wanted or role_filter:
+        holders = {r.user for r in report.roles}
+        report.users = {uid: u for uid, u in report.users.items() if uid in holders}
+        say(f"Kept the {len(report.users)} users who hold the selected roles in the "
+            "selected projects.")
     return report
 
 

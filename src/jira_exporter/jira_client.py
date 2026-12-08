@@ -397,6 +397,10 @@ class JiraClient:
             return self._paged_values(f"{self.api}/project/search", ("values",), cancelled)
         return self._request("GET", f"{self.api}/project", cancelled=cancelled)
 
+    def all_roles(self, cancelled: Callable[[], bool] | None = None) -> list[dict]:
+        """Every project role defined in Jira ({"name", "id", ...})."""
+        return self._request("GET", f"{self.api}/role", cancelled=cancelled)
+
     def project_roles(self, project_key: str,
                       cancelled: Callable[[], bool] | None = None) -> dict[str, str]:
         """Role name -> role id for a project."""

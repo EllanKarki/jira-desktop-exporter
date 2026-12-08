@@ -311,6 +311,10 @@ class FakeJira(BaseHTTPRequestHandler):
             page = members[start:start + 1]  # force paging
             return self._send(200, {"values": page, "total": len(members),
                                     "isLast": start + 1 >= len(members)})
+        if what == "role":
+            return self._send(200, [{"name": "Administrators", "id": 10003},
+                                    {"name": "Developers", "id": 10001},
+                                    {"name": "Users", "id": 10002}])
         if what == ("project/search" if cloud else "project"):
             if cloud:
                 return self._send(200, {"values": d["projects"], "isLast": True,
