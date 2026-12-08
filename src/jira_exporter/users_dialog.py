@@ -7,22 +7,21 @@ from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QSettings, Qt, Signal
-from PySide6.QtGui import QStandardItem, QStandardItemModel
 from PySide6.QtWidgets import (
-    QComboBox,
+    QCheckBox,
     QDialog,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
-    QStyle,
-    QStyleOptionComboBox,
-    QStylePainter,
     QVBoxLayout,
 )
 
@@ -31,37 +30,54 @@ from jira_exporter.timing import ExportTimer
 from jira_exporter.user_export import collect, write_users_xlsx
 
 
-class MultiPicker(QComboBox):
-    """A drop-down list with a tick box per item. The first item, "All ...", is ticked
-    when nothing else is; ticking an item unticks it, and the list stays open while
-    you tick. The closed box shows what is ticked."""
+class MultiPicker(QPushButton):
+    """A drop-down list with a tick box per item and a search box on top.
+
+    Typing in the search box shows only the items whose text contains what was typed.
+    The first item, "All ...", is ticked when nothing else is; clicking it unticks
+    everything. The list stays open while you tick; the button shows what is ticked."""
 
     def __init__(self, all_label: str, noun: str, parent=None):
         super().__init__(parent)
         self.all_label, self.noun = all_label, noun
-        self.setModel(QStandardItemModel(self))
-        self.view().pressed.connect(self._pressed)
-        self._keep_open = False
+        self.setStyleSheet("text-align: left; padding: 3px 8px;")
+        self.popup = QFrame(self, Qt.Popup)
+        self.popup.setFrameShape(QFrame.StyledPanel)
+        self.search = QLineEdit(self.popup)
+        self.search.setPlaceholderText(f"Type to search {noun}...")
+        self.search.setClearButtonEnabled(True)
+        self.search.textChanged.connect(self._filter)
+        self.search.returnPressed.connect(self._toggle_first_match)
+        self.list = QListWidget(self.popup)
+        self.list.itemClicked.connect(self._pressed)
+        self.list.itemActivated.connect(self._pressed)
+        box = QVBoxLayout(self.popup)
+        box.setContentsMargins(4, 4, 4, 4)
+        box.addWidget(self.search)
+        box.addWidget(self.list)
+        self.clicked.connect(self.show_popup)
         self.set_items([])
 
     def set_items(self, items: list[tuple[str, str]], checked: list[str] | None = None):
         """`items` = (value, label) pairs; `checked` = the values to tick."""
-        model: QStandardItemModel = self.model()
-        model.clear()
-        everything = QStandardItem(self.all_label)
-        everything.setData("", Qt.UserRole)
-        model.appendRow(everything)
+        self.list.clear()
         wanted = set(checked or [])
-        for value, label in items:
-            item = QStandardItem(label)
-            item.setData(value, Qt.UserRole)
-            item.setCheckState(Qt.Checked if value in wanted else Qt.Unchecked)
-            model.appendRow(item)
+        for value, label in [("", self.all_label)] + list(items):
+            item = QListWidgetItem(label)
+            item.setData(Qt.UserRole, value)
+            # Not user-checkable: a click anywhere on the row toggles it, once.
+            item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+            item.setCheckState(Qt.Checked if value and value in wanted else Qt.Unchecked)
+            self.list.addItem(item)
+        self._filter(self.search.text())
         self._fix_all()
 
-    def _rows(self):
-        model = self.model()
-        return [model.item(r) for r in range(1, model.rowCount())]
+    def count(self) -> int:
+        """Rows in the list, the "All" row included."""
+        return self.list.count()
+
+    def _rows(self) -> list[QListWidgetItem]:
+        return [self.list.item(r) for r in range(1, self.list.count())]
 
     def set_checked(self, values: list[str]):
         wanted = set(values)
@@ -73,42 +89,53 @@ class MultiPicker(QComboBox):
         """The ticked values; empty means all."""
         return [i.data(Qt.UserRole) for i in self._rows() if i.checkState() == Qt.Checked]
 
-    def _pressed(self, index):
-        item = self.model().itemFromIndex(index)
-        if index.row() == 0:
+    def visible_labels(self) -> list[str]:
+        """The item labels the search leaves showing (not the "All" row)."""
+        return [i.text() for i in self._rows() if not i.isHidden()]
+
+    def _filter(self, text: str):
+        needle = text.strip().lower()
+        for item in self._rows():
+            item.setHidden(bool(needle) and needle not in item.text().lower())
+
+    def _toggle_first_match(self):
+        """Enter in the search box ticks or unticks the first item showing."""
+        shown = [i for i in self._rows() if not i.isHidden()]
+        if self.search.text().strip() and shown:
+            self._pressed(shown[0])
+
+    def _pressed(self, item: QListWidgetItem):
+        if self.list.row(item) == 0:
             for i in self._rows():
                 i.setCheckState(Qt.Unchecked)
         else:
             item.setCheckState(Qt.Unchecked if item.checkState() == Qt.Checked else Qt.Checked)
         self._fix_all()
-        self._keep_open = True
 
     def _fix_all(self):
-        self.model().item(0).setCheckState(Qt.Unchecked if self.checked() else Qt.Checked)
-        self.update()
+        if self.list.count():
+            self.list.item(0).setCheckState(Qt.Unchecked if self.checked() else Qt.Checked)
+        text = self.summary()
+        self.setText(text + "  \u25be")
+        self.setToolTip(text)
 
     def summary(self) -> str:
-        values = self.checked()
-        if not values:
-            return self.all_label
         labels = [i.text() for i in self._rows() if i.checkState() == Qt.Checked]
+        if not labels:
+            return self.all_label
         if len(labels) <= 3:
             return ", ".join(labels)
         return f"{len(labels)} {self.noun} selected"
 
-    def hidePopup(self):
-        if self._keep_open:  # a tick, not a click outside: stay open
-            self._keep_open = False
-            return
-        super().hidePopup()
-
-    def paintEvent(self, event):
-        painter = QStylePainter(self)
-        opt = QStyleOptionComboBox()
-        self.initStyleOption(opt)
-        opt.currentText = self.summary()
-        painter.drawComplexControl(QStyle.CC_ComboBox, opt)
-        painter.drawControl(QStyle.CE_ComboBoxLabel, opt)
+    def show_popup(self):
+        self.search.clear()
+        width = max(self.width(), 320)
+        rows = min(max(self.list.count(), 4), 14)
+        self.popup.resize(width, self.search.sizeHint().height()
+                          + rows * max(self.list.sizeHintForRow(0), 18) + 20)
+        self.popup.move(self.mapToGlobal(self.rect().bottomLeft()))
+        self.popup.show()
+        self.search.setFocus()
 
 
 class ChoicesLoader(QObject):
@@ -145,10 +172,14 @@ class UsersWorker(QObject):
     failed = Signal(str)
 
     def __init__(self, client: JiraClient, out_path: Path,
-                 projects: list[str] | None = None, roles: list[str] | None = None):
+                 projects: list[str] | None = None, roles: list[str] | None = None,
+                 include_groups: bool = True, include_roles: bool = True):
         super().__init__()
         self.client, self.out_path = client, out_path
-        self.projects, self.roles = projects or [], roles or []
+        self.include_groups, self.include_roles = include_groups, include_roles
+        # The project and role filters only make sense when roles are read.
+        self.projects = (projects or []) if include_roles else []
+        self.roles = (roles or []) if include_roles else []
         self.cancelled = False
         self._lines: list[str] = []
 
@@ -169,7 +200,8 @@ class UsersWorker(QObject):
                           + "; roles: " + (", ".join(self.roles) or "all"))
             report = collect(self.client, self._say, self.progress.emit,
                              lambda: self.cancelled, timer.step,
-                             self.projects, self.roles)
+                             self.projects, self.roles,
+                             self.include_groups, self.include_roles)
             count = write_users_xlsx(self.out_path, report)
             timer.step(f"Saved {self.out_path.name}")
             result = (count, len(report.roles))
@@ -227,17 +259,28 @@ class UsersDialog(QDialog):
         for picker in (self.projects, self.roles):
             picker.setEnabled(False)
             picker.setMinimumWidth(320)
+        self.include_groups = QCheckBox("Groups")
+        self.include_roles = QCheckBox("Project roles")
+        self.include_groups.setChecked(_flag(settings.value("users_include_groups")))
+        self.include_roles.setChecked(_flag(settings.value("users_include_roles")))
+        self.include_roles.toggled.connect(lambda _: self._enable_pickers())
+        include_row = QHBoxLayout()
+        include_row.addWidget(self.include_groups)
+        include_row.addWidget(self.include_roles)
+        include_row.addStretch(1)
         form = QFormLayout()
+        form.addRow("Include", include_row)
         form.addRow("Projects", self.projects)
         form.addRow("Project roles", self.roles)
         form.addRow("Save to", out_row)
 
-        note = QLabel("Exports every user (active and inactive) with their groups and "
-                      "project roles. Pick projects or roles to list only the users who "
-                      "hold those roles in those projects. This makes one request per "
-                      "group and per project role, so on a large Jira it can take a "
-                      "while. Jira admin rights are needed to see all users, groups "
-                      "and roles.")
+        note = QLabel("Exports every user (active and inactive), with their groups and "
+                      "project roles when those are ticked. Untick one to leave it out "
+                      "and skip reading it from Jira. Pick projects or roles to list "
+                      "only the users who hold those roles in those projects. This makes "
+                      "one request per group and per project role, so on a large Jira "
+                      "it can take a while. Jira admin rights are needed to see all "
+                      "users, groups and roles.")
         note.setWordWrap(True)
 
         self.export_btn = QPushButton("Export to Excel")
@@ -286,8 +329,7 @@ class UsersDialog(QDialog):
         self.projects.set_items(items, saved_p)
         names = sorted({r.get("name", "") for r in roles if r.get("name")}, key=str.lower)
         self.roles.set_items([(n, n) for n in names], saved_r)
-        for picker in (self.projects, self.roles):
-            picker.setEnabled(self._worker is None)
+        self._enable_pickers()
         self.progress_label.setText("")
         if problem:
             self.log.appendPlainText(f"Warning: {problem}")
@@ -311,11 +353,14 @@ class UsersDialog(QDialog):
             return
         self.settings.setValue("users_dir", str(out.parent))
         projects, roles = self.projects.checked(), self.roles.checked()
+        groups_on, roles_on = self.include_groups.isChecked(), self.include_roles.isChecked()
+        self.settings.setValue("users_include_groups", groups_on)
+        self.settings.setValue("users_include_roles", roles_on)
         if self._loader is None:  # don't forget a saved choice the lists never showed
             self.settings.setValue("users_projects", projects)
             self.settings.setValue("users_roles", roles)
         _prune()
-        worker = UsersWorker(self.client, out, projects, roles)
+        worker = UsersWorker(self.client, out, projects, roles, groups_on, roles_on)
         worker.log.connect(self._on_log)
         worker.progress.connect(self._on_progress)
         worker.finished.connect(self._on_finished)
@@ -330,11 +375,20 @@ class UsersDialog(QDialog):
         thread.start()
 
     def _busy(self, busy: bool):
-        for w in (self.out_path, self.browse, self.export_btn):
+        for w in (self.out_path, self.browse, self.export_btn,
+                  self.include_groups, self.include_roles):
             w.setEnabled(not busy)
-        for picker in (self.projects, self.roles):
-            picker.setEnabled(not busy and self._loader is None)
+        self._enable_pickers(busy)
         self.cancel_btn.setEnabled(busy)
+
+    def _enable_pickers(self, busy: bool | None = None):
+        """The pickers work once their lists are loaded, while no export runs, and
+        only when Project roles is ticked (they filter by role)."""
+        if busy is None:
+            busy = self._worker is not None
+        on = not busy and self._loader is None and self.include_roles.isChecked()
+        for picker in (self.projects, self.roles):
+            picker.setEnabled(on)
 
     def _cancel(self):
         if self._worker is not None:
@@ -394,6 +448,15 @@ def _list(value) -> list[str]:
     if not value:
         return []
     return [value] if isinstance(value, str) else [str(v) for v in value]
+
+
+def _flag(value, default: bool = True) -> bool:
+    """A tick saved in QSettings: may come back as a bool, "true"/"false", or None."""
+    if value is None or value == "":
+        return default
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1", "yes")
+    return bool(value)
 
 
 def _prune():

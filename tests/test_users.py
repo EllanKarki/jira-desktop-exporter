@@ -202,9 +202,23 @@ def test_dialog_pickers_filter_the_export(jira_server, tmp_path):
     dlg.projects.set_checked(["ABC"])
     dlg.roles.set_checked(["Developers", "Users"])
     assert dlg.projects.summary() == "ABC - Alpha"
+    # Typing in the search box narrows the list, by key or by name.
+    dlg.projects.search.setText("xra")
+    assert dlg.projects.visible_labels() == ["XYZ - Xray"]
+    dlg.projects.search.setText("abc")
+    assert dlg.projects.visible_labels() == ["ABC - Alpha"]
+    dlg.projects.search.setText("")
+    assert dlg.projects.visible_labels() == ["ABC - Alpha", "XYZ - Xray"]
+    # Enter ticks the first match; again unticks it.
+    dlg.projects.search.setText("xyz")
+    dlg.projects._toggle_first_match()
+    assert dlg.projects.checked() == ["ABC", "XYZ"]
+    dlg.projects._toggle_first_match()
+    assert dlg.projects.checked() == ["ABC"]
+    dlg.projects.search.setText("")
     assert dlg.roles.summary() == "Developers, Users"
     # Clicking "All roles" clears the ticks.
-    dlg.roles._pressed(dlg.roles.model().index(0, 0))
+    dlg.roles._pressed(dlg.roles.list.item(0))
     assert dlg.roles.checked() == [] and dlg.roles.summary() == "All roles"
     dlg.roles.set_checked(["Developers"])
     out = tmp_path / "picked.xlsx"
@@ -218,4 +232,88 @@ def test_dialog_pickers_filter_the_export(jira_server, tmp_path):
     again = UsersDialog(client(jira_server), settings)
     wait(lambda: again.projects.isEnabled())
     assert again.projects.checked() == ["ABC"] and again.roles.checked() == ["Developers"]
+    again.reject()
+
+
+def test_groups_left_out(jira_server, tmp_path):
+    said = []
+    report = collect(client(jira_server), said.append, include_groups=False)
+    out = tmp_path / "no-groups.xlsx"
+    write_users_xlsx(out, report)
+    users, roles = _sheets(out)
+    assert users[0] == [c for c in USER_COLUMNS if c != "Groups"]
+    assert len(roles) > 1  # the Project roles sheet is still there
+    paths = [p for p, _ in jira_server.requests]
+    assert any("/user/search" in p for p in paths)  # requests are being recorded
+    assert not any("/groups/picker" in p or "/group/bulk" in p for p in paths)
+    # dave is reached through the jira-devs group in ABC's Developers role.
+    assert any(r[0] == "dave" and r[5] == "jira-devs" for r in roles[1:])
+
+
+def test_roles_left_out(jira_server, tmp_path):
+    from openpyxl import load_workbook
+    report = collect(client(jira_server), lambda t: None, include_roles=False,
+                     projects_wanted=["ABC"])
+    out = tmp_path / "no-roles.xlsx"
+    n = write_users_xlsx(out, report)
+    wb = load_workbook(out)
+    assert wb.sheetnames == ["Users"]
+    rows = [[c.value for c in r] for r in wb["Users"].iter_rows()]
+    assert rows[0] == [c for c in USER_COLUMNS if c != "Project roles"]
+    assert n == 4  # the project filter doesn't apply without roles
+    paths = [p for p, _ in jira_server.requests]
+    assert any("/user/search" in p for p in paths) and any("/group" in p for p in paths)
+    assert not any("/project" in p for p in paths)
+
+
+def test_both_left_out(jira_server, tmp_path):
+    report = collect(client(jira_server), lambda t: None,
+                     include_groups=False, include_roles=False)
+    out = tmp_path / "plain.xlsx"
+    write_users_xlsx(out, report)
+    users = _sheets_users(out)
+    assert users[0] == ["Username", "Full name", "Email address", "Status"]
+    assert len(users) == 4  # alice, bob, carol; dave is only found through a group
+
+
+def _sheets_users(path):
+    from openpyxl import load_workbook
+    return [[c.value for c in r] for r in load_workbook(path)["Users"].iter_rows()]
+
+
+def test_dialog_include_boxes(jira_server, tmp_path):
+    from PySide6.QtCore import QSettings
+    from PySide6.QtWidgets import QApplication
+    from jira_exporter.users_dialog import UsersDialog
+    for fmt in (QSettings.NativeFormat, QSettings.IniFormat):
+        QSettings.setPath(fmt, QSettings.UserScope, str(tmp_path))
+    qapp = QApplication.instance() or QApplication([])
+    settings = QSettings("JiraDesktopExporter", "test-include")
+    dlg = UsersDialog(client(jira_server), settings)
+
+    def wait(cond):
+        end = time.monotonic() + 10
+        while not cond() and time.monotonic() < end:
+            qapp.processEvents()
+            time.sleep(0.02)
+        assert cond()
+
+    wait(lambda: dlg.projects.isEnabled())
+    assert dlg.include_groups.isChecked() and dlg.include_roles.isChecked()
+    dlg.include_roles.setChecked(False)
+    assert not dlg.projects.isEnabled() and not dlg.roles.isEnabled()
+    dlg.include_groups.setChecked(False)
+    out = tmp_path / "boxes.xlsx"
+    dlg.out_path.setText(str(out))
+    dlg.export_btn.click()
+    wait(lambda: dlg._worker is None)
+    assert "Done:" in dlg.log.toPlainText(), dlg.log.toPlainText()
+    assert _sheets_users(out)[0] == ["Username", "Full name", "Email address", "Status"]
+    dlg.reject()
+    again = UsersDialog(client(jira_server), settings)
+    assert not again.include_groups.isChecked() and not again.include_roles.isChecked()
+    wait(lambda: again._loader is None)
+    assert not again.projects.isEnabled()
+    again.include_roles.setChecked(True)
+    assert again.projects.isEnabled()
     again.reject()
