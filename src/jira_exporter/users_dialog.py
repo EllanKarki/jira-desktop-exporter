@@ -6,8 +6,10 @@ import threading
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QSettings, Signal
+from PySide6.QtCore import QObject, QSettings, Qt, Signal
+from PySide6.QtGui import QStandardItem, QStandardItemModel
 from PySide6.QtWidgets import (
+    QComboBox,
     QDialog,
     QFileDialog,
     QFormLayout,
@@ -18,12 +20,117 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QStyle,
+    QStyleOptionComboBox,
+    QStylePainter,
     QVBoxLayout,
 )
 
 from jira_exporter.jira_client import Cancelled, JiraClient, JiraError
 from jira_exporter.timing import ExportTimer
 from jira_exporter.user_export import collect, write_users_xlsx
+
+
+class MultiPicker(QComboBox):
+    """A drop-down list with a tick box per item. The first item, "All ...", is ticked
+    when nothing else is; ticking an item unticks it, and the list stays open while
+    you tick. The closed box shows what is ticked."""
+
+    def __init__(self, all_label: str, noun: str, parent=None):
+        super().__init__(parent)
+        self.all_label, self.noun = all_label, noun
+        self.setModel(QStandardItemModel(self))
+        self.view().pressed.connect(self._pressed)
+        self._keep_open = False
+        self.set_items([])
+
+    def set_items(self, items: list[tuple[str, str]], checked: list[str] | None = None):
+        """`items` = (value, label) pairs; `checked` = the values to tick."""
+        model: QStandardItemModel = self.model()
+        model.clear()
+        everything = QStandardItem(self.all_label)
+        everything.setData("", Qt.UserRole)
+        model.appendRow(everything)
+        wanted = set(checked or [])
+        for value, label in items:
+            item = QStandardItem(label)
+            item.setData(value, Qt.UserRole)
+            item.setCheckState(Qt.Checked if value in wanted else Qt.Unchecked)
+            model.appendRow(item)
+        self._fix_all()
+
+    def _rows(self):
+        model = self.model()
+        return [model.item(r) for r in range(1, model.rowCount())]
+
+    def set_checked(self, values: list[str]):
+        wanted = set(values)
+        for item in self._rows():
+            item.setCheckState(Qt.Checked if item.data(Qt.UserRole) in wanted else Qt.Unchecked)
+        self._fix_all()
+
+    def checked(self) -> list[str]:
+        """The ticked values; empty means all."""
+        return [i.data(Qt.UserRole) for i in self._rows() if i.checkState() == Qt.Checked]
+
+    def _pressed(self, index):
+        item = self.model().itemFromIndex(index)
+        if index.row() == 0:
+            for i in self._rows():
+                i.setCheckState(Qt.Unchecked)
+        else:
+            item.setCheckState(Qt.Unchecked if item.checkState() == Qt.Checked else Qt.Checked)
+        self._fix_all()
+        self._keep_open = True
+
+    def _fix_all(self):
+        self.model().item(0).setCheckState(Qt.Unchecked if self.checked() else Qt.Checked)
+        self.update()
+
+    def summary(self) -> str:
+        values = self.checked()
+        if not values:
+            return self.all_label
+        labels = [i.text() for i in self._rows() if i.checkState() == Qt.Checked]
+        if len(labels) <= 3:
+            return ", ".join(labels)
+        return f"{len(labels)} {self.noun} selected"
+
+    def hidePopup(self):
+        if self._keep_open:  # a tick, not a click outside: stay open
+            self._keep_open = False
+            return
+        super().hidePopup()
+
+    def paintEvent(self, event):
+        painter = QStylePainter(self)
+        opt = QStyleOptionComboBox()
+        self.initStyleOption(opt)
+        opt.currentText = self.summary()
+        painter.drawComplexControl(QStyle.CC_ComboBox, opt)
+        painter.drawControl(QStyle.CE_ComboBoxLabel, opt)
+
+
+class ChoicesLoader(QObject):
+    """Reads the project and role lists for the pickers, off the GUI thread."""
+
+    loaded = Signal(object, object, str)  # projects, roles, problem
+
+    def __init__(self, client: JiraClient):
+        super().__init__()
+        self.client = client
+
+    def run(self):
+        projects, roles, problems = [], [], []
+        try:
+            projects = self.client.all_projects()
+        except Exception as exc:  # JiraError, or anything unexpected: keep the dialog
+            problems.append(f"Could not list projects: {exc}")
+        try:
+            roles = self.client.all_roles()
+        except Exception as exc:
+            problems.append(f"Could not list project roles: {exc}")
+        self.loaded.emit(projects, roles, "\n".join(problems))
 
 
 class UsersWorker(QObject):
@@ -37,9 +144,11 @@ class UsersWorker(QObject):
     finished = Signal(int, int, str)  # users, role rows, path
     failed = Signal(str)
 
-    def __init__(self, client: JiraClient, out_path: Path):
+    def __init__(self, client: JiraClient, out_path: Path,
+                 projects: list[str] | None = None, roles: list[str] | None = None):
         super().__init__()
         self.client, self.out_path = client, out_path
+        self.projects, self.roles = projects or [], roles or []
         self.cancelled = False
         self._lines: list[str] = []
 
@@ -55,8 +164,12 @@ class UsersWorker(QObject):
             self._say)
         error, result = None, None
         try:
+            if self.projects or self.roles:
+                self._say("Projects: " + (", ".join(self.projects) or "all")
+                          + "; roles: " + (", ".join(self.roles) or "all"))
             report = collect(self.client, self._say, self.progress.emit,
-                             lambda: self.cancelled, timer.step)
+                             lambda: self.cancelled, timer.step,
+                             self.projects, self.roles)
             count = write_users_xlsx(self.out_path, report)
             timer.step(f"Saved {self.out_path.name}")
             result = (count, len(report.roles))
@@ -99,6 +212,7 @@ class UsersDialog(QDialog):
         self.resize(720, 480)
         self.client, self.settings = client, settings
         self._worker: UsersWorker | None = None
+        self._loader: ChoicesLoader | None = None
 
         stamp = datetime.now().strftime("%Y%m%d")
         folder = Path(settings.value("users_dir", str(Path.home())))
@@ -108,13 +222,22 @@ class UsersDialog(QDialog):
         out_row = QHBoxLayout()
         out_row.addWidget(self.out_path, 1)
         out_row.addWidget(self.browse)
+        self.projects = MultiPicker("All projects", "projects")
+        self.roles = MultiPicker("All roles", "roles")
+        for picker in (self.projects, self.roles):
+            picker.setEnabled(False)
+            picker.setMinimumWidth(320)
         form = QFormLayout()
+        form.addRow("Projects", self.projects)
+        form.addRow("Project roles", self.roles)
         form.addRow("Save to", out_row)
 
         note = QLabel("Exports every user (active and inactive) with their groups and "
-                      "project roles. This makes one request per group and per project "
-                      "role, so on a large Jira it can take a while. Jira admin rights "
-                      "are needed to see all users, groups and roles.")
+                      "project roles. Pick projects or roles to list only the users who "
+                      "hold those roles in those projects. This makes one request per "
+                      "group and per project role, so on a large Jira it can take a "
+                      "while. Jira admin rights are needed to see all users, groups "
+                      "and roles.")
         note.setWordWrap(True)
 
         self.export_btn = QPushButton("Export to Excel")
@@ -141,6 +264,33 @@ class UsersDialog(QDialog):
         box.addWidget(self.progress)
         box.addWidget(self.progress_label)
         box.addWidget(self.log, 1)
+        self._load_choices()
+
+    def _load_choices(self):
+        self.progress_label.setText("Loading projects and roles...")
+        loader = ChoicesLoader(self.client)
+        loader.loaded.connect(self._on_choices)
+        thread = threading.Thread(target=loader.run, daemon=True, name="users-choices")
+        _WORKERS.add((thread, loader))
+        self._loader = loader
+        thread.start()
+
+    def _on_choices(self, projects: list, roles: list, problem: str):
+        if self.sender() is not self._loader:
+            return
+        self._loader = None
+        saved_p = _list(self.settings.value("users_projects"))
+        saved_r = _list(self.settings.value("users_roles"))
+        items = sorted(((p.get("key", ""), f"{p.get('key', '')} - {p.get('name', '')}")
+                        for p in projects if p.get("key")), key=lambda kv: kv[0])
+        self.projects.set_items(items, saved_p)
+        names = sorted({r.get("name", "") for r in roles if r.get("name")}, key=str.lower)
+        self.roles.set_items([(n, n) for n in names], saved_r)
+        for picker in (self.projects, self.roles):
+            picker.setEnabled(self._worker is None)
+        self.progress_label.setText("")
+        if problem:
+            self.log.appendPlainText(f"Warning: {problem}")
 
     def _pick_output(self):
         path, _ = QFileDialog.getSaveFileName(self, "Save users to", self.out_path.text(),
@@ -160,8 +310,12 @@ class UsersDialog(QDialog):
             QMessageBox.critical(self, "Folder missing", f"Folder does not exist: {out.parent}")
             return
         self.settings.setValue("users_dir", str(out.parent))
+        projects, roles = self.projects.checked(), self.roles.checked()
+        if self._loader is None:  # don't forget a saved choice the lists never showed
+            self.settings.setValue("users_projects", projects)
+            self.settings.setValue("users_roles", roles)
         _prune()
-        worker = UsersWorker(self.client, out)
+        worker = UsersWorker(self.client, out, projects, roles)
         worker.log.connect(self._on_log)
         worker.progress.connect(self._on_progress)
         worker.finished.connect(self._on_finished)
@@ -178,6 +332,8 @@ class UsersDialog(QDialog):
     def _busy(self, busy: bool):
         for w in (self.out_path, self.browse, self.export_btn):
             w.setEnabled(not busy)
+        for picker in (self.projects, self.roles):
+            picker.setEnabled(not busy and self._loader is None)
         self.cancel_btn.setEnabled(busy)
 
     def _cancel(self):
@@ -230,7 +386,14 @@ class UsersDialog(QDialog):
         super().reject()
 
 
-_WORKERS: set[tuple[threading.Thread, UsersWorker]] = set()
+_WORKERS: set[tuple[threading.Thread, QObject]] = set()
+
+
+def _list(value) -> list[str]:
+    """A list saved in QSettings: may come back as a list, one string, or None."""
+    if not value:
+        return []
+    return [value] if isinstance(value, str) else [str(v) for v in value]
 
 
 def _prune():

@@ -140,3 +140,82 @@ def test_menu_opens_export_users(jira_server, tmp_path):
     win._on_logout()
     qapp.processEvents()
     win.close()
+
+
+def _filtered(srv, tmp_path, projects=None, roles=None):
+    said = []
+    report = collect(client(srv), said.append, projects_wanted=projects, roles_wanted=roles)
+    out = tmp_path / "f.xlsx"
+    write_users_xlsx(out, report)
+    users, role_rows = _sheets(out)
+    return [r[0] for r in users[1:]], role_rows[1:], report, said
+
+
+def test_project_filter_keeps_only_role_holders(jira_server, tmp_path):
+    users, roles, report, said = _filtered(jira_server, tmp_path, projects=["XYZ"])
+    assert users == ["alice"]
+    assert roles == [["alice", "Alice A", "XYZ", "Xray", "Developers", "Direct"]]
+    assert not any("/project/ABC/role" in p for p, _ in jira_server.requests)
+    assert any("Kept the 1 users" in s for s in said)
+
+
+def test_role_filter_across_projects(jira_server, tmp_path):
+    users, roles, _, _ = _filtered(jira_server, tmp_path, roles=["users"])  # any case
+    assert users == ["carol"] and [r[4] for r in roles] == ["Users"]
+
+
+def test_project_and_role_filters_together(jira_server, tmp_path):
+    users, roles, _, _ = _filtered(jira_server, tmp_path, projects=["ABC"],
+                                   roles=["Developers"])
+    assert users == ["alice", "bob", "dave"]
+    assert {r[2] for r in roles} == {"ABC"} and {r[4] for r in roles} == {"Developers"}
+    # The Users role in ABC was never read.
+    assert not any(p.endswith("/project/ABC/role/10002") for p, _ in jira_server.requests)
+
+
+def test_unknown_project_is_reported(jira_server, tmp_path):
+    users, _, report, _ = _filtered(jira_server, tmp_path, projects=["XYZ", "NOPE"])
+    assert users == ["alice"]
+    assert any("NOPE" in w and "not found" in w for w in report.warnings)
+
+
+def test_dialog_pickers_filter_the_export(jira_server, tmp_path):
+    from PySide6.QtCore import QSettings
+    from PySide6.QtWidgets import QApplication
+    from jira_exporter.users_dialog import UsersDialog
+    for fmt in (QSettings.NativeFormat, QSettings.IniFormat):
+        QSettings.setPath(fmt, QSettings.UserScope, str(tmp_path))
+    qapp = QApplication.instance() or QApplication([])
+    settings = QSettings("JiraDesktopExporter", "test-pickers")
+    dlg = UsersDialog(client(jira_server), settings)
+
+    def wait(cond):
+        end = time.monotonic() + 10
+        while not cond() and time.monotonic() < end:
+            qapp.processEvents()
+            time.sleep(0.02)
+        assert cond()
+
+    wait(lambda: dlg.projects.isEnabled())
+    assert dlg.projects.summary() == "All projects" and dlg.roles.summary() == "All roles"
+    assert dlg.projects.count() == 3 and dlg.roles.count() == 4  # + the "All" row
+    dlg.projects.set_checked(["ABC"])
+    dlg.roles.set_checked(["Developers", "Users"])
+    assert dlg.projects.summary() == "ABC - Alpha"
+    assert dlg.roles.summary() == "Developers, Users"
+    # Clicking "All roles" clears the ticks.
+    dlg.roles._pressed(dlg.roles.model().index(0, 0))
+    assert dlg.roles.checked() == [] and dlg.roles.summary() == "All roles"
+    dlg.roles.set_checked(["Developers"])
+    out = tmp_path / "picked.xlsx"
+    dlg.out_path.setText(str(out))
+    dlg.export_btn.click()
+    wait(lambda: dlg._worker is None)
+    assert "Done: 3 users" in dlg.log.toPlainText(), dlg.log.toPlainText()
+    assert [r[0] for r in _sheets(out)[0][1:]] == ["alice", "bob", "dave"]
+    dlg.reject()
+    # The choice is remembered for next time.
+    again = UsersDialog(client(jira_server), settings)
+    wait(lambda: again.projects.isEnabled())
+    assert again.projects.checked() == ["ABC"] and again.roles.checked() == ["Developers"]
+    again.reject()
