@@ -33,6 +33,8 @@ class UserReport:
     roles: list[RoleRow] = field(default_factory=list)
     groups_ok: bool = True  # False when the group list couldn't be read
     roles_ok: bool = True
+    include_groups: bool = True  # False: the Groups column is left out
+    include_roles: bool = True  # False: the Project roles column and sheet are left out
     warnings: list[str] = field(default_factory=list)
 
 
@@ -41,18 +43,21 @@ def collect(client: JiraClient, say: Callable[[str], None],
             cancelled: Callable[[], bool] | None = None,
             step: Callable[[str], None] | None = None,
             projects_wanted: list[str] | None = None,
-            roles_wanted: list[str] | None = None) -> UserReport:
+            roles_wanted: list[str] | None = None,
+            include_groups: bool = True, include_roles: bool = True) -> UserReport:
     """Read users, then group memberships, then every project's role members.
 
     `projects_wanted` (project keys) and `roles_wanted` (role names) limit the roles
     read to those; when either is given, only users holding one of those roles are
     kept. None or empty means all.
+    `include_groups` False skips the group scan; `include_roles` False skips the
+    projects and their roles (and with them the project and role filters).
     A permission error on groups or roles is a warning: that column is left blank.
     Raises Cancelled if `cancelled()` turns true."""
     progress = progress or (lambda *a: None)
     step = step or (lambda label: None)
     stop = cancelled or (lambda: False)
-    report = UserReport()
+    report = UserReport(include_groups=include_groups, include_roles=include_roles)
 
     def check():
         if stop():
@@ -86,15 +91,18 @@ def collect(client: JiraClient, say: Callable[[str], None],
             ids.append(uid)
         members[group_name] = ids
 
-    say("Reading groups...")
-    try:
-        groups = client.all_groups(stop)
-    except Cancelled:
-        raise
-    except JiraError as exc:
-        report.groups_ok = False
-        groups = []
-        warn(f"Could not read the group list, so Groups is left blank: {exc}")
+    groups = []
+    if include_groups:
+        say("Reading groups...")
+        try:
+            groups = client.all_groups(stop)
+        except Cancelled:
+            raise
+        except JiraError as exc:
+            report.groups_ok = False
+            warn(f"Could not read the group list, so Groups is left blank: {exc}")
+    else:
+        say("Groups not ticked, so group memberships are not read.")
     for i, g in enumerate(groups, 1):
         check()
         progress("Reading group members", i, len(groups))
@@ -110,6 +118,9 @@ def collect(client: JiraClient, say: Callable[[str], None],
     if groups:
         step(f"Read the members of {len(groups)} groups")
 
+    if not include_roles:
+        say("Project roles not ticked, so projects and roles are not read.")
+        return report
     say("Reading projects...")
     try:
         projects = client.all_projects(stop)
@@ -200,6 +211,16 @@ def role_label(row: RoleRow) -> str:
     return text if row.via == DIRECT else f"{text} (via group {row.via})"
 
 
+def user_columns(report: UserReport) -> list[str]:
+    """USER_COLUMNS without the columns that weren't ticked."""
+    skip = set()
+    if not report.include_groups:
+        skip.add("Groups")
+    if not report.include_roles:
+        skip.add("Project roles")
+    return [c for c in USER_COLUMNS if c not in skip]
+
+
 def user_rows(report: UserReport) -> list[list]:
     by_user: dict[str, list[str]] = {}
     for r in report.roles:
@@ -207,14 +228,18 @@ def user_rows(report: UserReport) -> list[list]:
     rows = []
     for uid, u in sorted(report.users.items(),
                          key=lambda kv: (str(kv[1].get("displayName") or kv[0]).lower(), kv[0])):
-        rows.append([
+        row = [
             uid,
             u.get("displayName", ""),
             u.get("emailAddress", ""),
             "Active" if u.get("active", True) else "Inactive",
-            ", ".join(sorted(report.groups.get(uid, ()), key=str.lower)) if report.groups_ok else "",
-            ", ".join(by_user.get(uid, [])) if report.roles_ok else "",
-        ])
+        ]
+        if report.include_groups:
+            row.append(", ".join(sorted(report.groups.get(uid, ()), key=str.lower))
+                       if report.groups_ok else "")
+        if report.include_roles:
+            row.append(", ".join(by_user.get(uid, [])) if report.roles_ok else "")
+        rows.append(row)
     return rows
 
 
@@ -226,11 +251,13 @@ def role_rows(report: UserReport) -> list[list]:
 
 
 def write_users_xlsx(path: Path, report: UserReport) -> int:
-    """Write the Users and Project roles sheets. Returns the number of users."""
+    """Write the Users sheet, and the Project roles sheet when roles were included.
+    Returns the number of users."""
     wb = Workbook()
     users = user_rows(report)
-    _sheet(wb.active, "Users", USER_COLUMNS, users)
-    _sheet(wb.create_sheet(), "Project roles", ROLE_COLUMNS, role_rows(report))
+    _sheet(wb.active, "Users", user_columns(report), users)
+    if report.include_roles:
+        _sheet(wb.create_sheet(), "Project roles", ROLE_COLUMNS, role_rows(report))
     wb.save(path)
     return len(users)
 
